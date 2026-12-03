@@ -14,10 +14,79 @@ app.use((req, res, next) => {
   next();
 });
 
-const pendingOrders = new Map();
+const ordersMap = new Map();
 
 function toSafeKey(v) {
   return String(v || "").toLowerCase().trim().replace(/[^a-z0-9_-]/g, "_");
+}
+
+function normalizeStatus(raw) {
+  const s = String(raw || "").toUpperCase().trim();
+  if (s === "SUCCESS" || s === "PAID" || s === "COMPLETED" || s === "COMPLETE") {
+    return "SUCCESS";
+  }
+  if (
+    s === "FAILED" ||
+    s === "FAIL" ||
+    s === "CANCELLED" ||
+    s === "CANCELED" ||
+    s === "EXPIRED" ||
+    s === "REJECTED"
+  ) {
+    return "FAILED";
+  }
+  return "PENDING";
+}
+
+async function findAndCreditUser(rawUser, mobileHint, amount) {
+  const dbUrl = String(process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
+  if (!dbUrl) return { ok: false, error: "Missing FIREBASE_DB_URL" };
+
+  const paidAmount = Number(amount || 0);
+  if (Number.isNaN(paidAmount) || paidAmount <= 0) {
+    return { ok: false, error: "Invalid amount" };
+  }
+
+  let safeUserKey = toSafeKey(rawUser);
+  let userRes = safeUserKey
+    ? await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`)
+    : null;
+  let userData = userRes ? await userRes.json().catch(() => null) : null;
+
+  if (!userData || typeof userData !== "object") {
+    const allUsersRes = await fetch(`${dbUrl}/users.json`);
+    const allUsers = await allUsersRes.json().catch(() => null);
+    const mobDigits = String(mobileHint || rawUser || "").replace(/\D/g, "").slice(-10);
+
+    if (allUsers && typeof allUsers === "object") {
+      for (const k of Object.keys(allUsers)) {
+        const uObj = allUsers[k];
+        if (!uObj || typeof uObj !== "object") continue;
+        const uEmail = String(uObj.user || "").toLowerCase().trim();
+        const uPhoneDigits = String(uObj.phone || uObj.user || "").replace(/\D/g, "").slice(-10);
+        if ((rawUser && uEmail === rawUser) || (mobDigits && uPhoneDigits === mobDigits)) {
+          safeUserKey = k;
+          userData = uObj;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!safeUserKey || !userData || typeof userData !== "object") {
+    return { ok: false, error: "User not found in Firebase" };
+  }
+
+  const currentDep = Number(userData.dep) || 0;
+  const newDep = Number((currentDep + paidAmount).toFixed(2));
+
+  await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ dep: newDep })
+  });
+
+  return { ok: true, userKey: safeUserKey, newDep: newDep };
 }
 
 app.get("/", (req, res) => {
@@ -83,10 +152,12 @@ app.post("/create-payment", async (req, res) => {
       });
     }
 
-    pendingOrders.set(orderId, {
+    ordersMap.set(orderId, {
       user: rawUser,
+      mobile: customerMobile,
       amount: amount,
       status: "PENDING",
+      credited: false,
       createdAt: Date.now()
     });
 
@@ -106,86 +177,65 @@ app.post("/create-payment", async (req, res) => {
 app.post("/webhook", async (req, res) => {
   try {
     const payload = req.body || {};
-    const status = String(
-      payload.status || payload.payment_status || payload.txn_status || ""
-    ).toUpperCase();
     const orderId = String(payload.order_id || payload.orderId || payload.txn_id || "").trim();
-    const matchedOrder = orderId ? pendingOrders.get(orderId) : null;
-
-    if (matchedOrder && status) {
-      matchedOrder.status =
-        status === "SUCCESS" || status === "PAID" || status === "COMPLETED"
-          ? "SUCCESS"
-          : (status === "FAILED" || status === "CANCELLED" || status === "EXPIRED" ? "FAILED" : status);
-      pendingOrders.set(orderId, matchedOrder);
-    }
-
-    if (status !== "SUCCESS" && status !== "PAID" && status !== "COMPLETED") {
-      return res.status(200).json({ ok: true, ignoredStatus: status || "UNKNOWN" });
-    }
-
-    const dbUrl = String(process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
-    if (!dbUrl) {
-      return res.status(500).json({ ok: false, error: "Missing FIREBASE_DB_URL" });
-    }
+    const status = normalizeStatus(payload.status || payload.payment_status || payload.txn_status);
+    const matched = orderId ? ordersMap.get(orderId) : null;
 
     const rawUser = String(
-      payload.user || payload.customer_id || payload.order_user || matchedOrder?.user || ""
+      payload.user || payload.customer_id || payload.order_user || matched?.user || ""
     )
       .toLowerCase()
       .trim();
+    const paidAmount = Number(payload.amount || payload.txn_amount || matched?.amount || 0);
 
-    const paidAmount = Number(payload.amount || payload.txn_amount || matchedOrder?.amount || 0);
-    if (Number.isNaN(paidAmount) || paidAmount <= 0) {
-      return res.status(200).json({ ok: true, invalidAmount: true });
+    if (orderId) {
+      ordersMap.set(orderId, {
+        user: rawUser,
+        mobile: String(payload.customer_mobile || payload.mobile || matched?.mobile || ""),
+        amount: paidAmount || Number(matched?.amount || 0),
+        status: status,
+        credited: Boolean(matched?.credited),
+        newDep: matched?.newDep ?? null,
+        createdAt: matched?.createdAt || Date.now()
+      });
     }
 
-    let safeUserKey = toSafeKey(rawUser);
-    let userRes = safeUserKey
-      ? await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`)
-      : null;
-    let userData = userRes ? await userRes.json().catch(() => null) : null;
-
-    if (!userData || typeof userData !== "object") {
-      const allUsersRes = await fetch(`${dbUrl}/users.json`);
-      const allUsers = await allUsersRes.json().catch(() => null);
-      const mobDigits = String(payload.customer_mobile || payload.mobile || rawUser).replace(/\D/g, "").slice(-10);
-
-      if (allUsers && typeof allUsers === "object") {
-        for (const k of Object.keys(allUsers)) {
-          const uObj = allUsers[k];
-          if (!uObj || typeof uObj !== "object") continue;
-          const uEmail = String(uObj.user || "").toLowerCase().trim();
-          const uPhoneDigits = String(uObj.phone || uObj.user || "").replace(/\D/g, "").slice(-10);
-          if ((rawUser && uEmail === rawUser) || (mobDigits && uPhoneDigits === mobDigits)) {
-            safeUserKey = k;
-            userData = uObj;
-            break;
-          }
-        }
-      }
+    if (status !== "SUCCESS") {
+      return res.status(200).json({ ok: true, status: status, credited: false });
     }
 
-    if (!safeUserKey || !userData || typeof userData !== "object") {
-      return res.status(200).json({ ok: false, error: "User not found in Firebase" });
+    if (matched?.credited) {
+      return res.status(200).json({ ok: true, status: "SUCCESS", alreadyCredited: true, newDep: matched.newDep });
     }
 
-    const currentDep = Number(userData.dep) || 0;
-    const newDep = Number((currentDep + paidAmount).toFixed(2));
+    const creditRes = await findAndCreditUser(
+      rawUser,
+      payload.customer_mobile || payload.mobile || matched?.mobile || "",
+      paidAmount
+    );
 
-    await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dep: newDep })
+    if (!creditRes.ok) {
+      return res.status(200).json({ ok: false, error: creditRes.error });
+    }
+
+    if (orderId) {
+      ordersMap.set(orderId, {
+        user: rawUser,
+        mobile: String(payload.customer_mobile || payload.mobile || matched?.mobile || ""),
+        amount: paidAmount,
+        status: "SUCCESS",
+        credited: true,
+        newDep: creditRes.newDep,
+        createdAt: matched?.createdAt || Date.now()
+      });
+    }
+
+    return res.status(200).json({
+      ok: true,
+      order_id: orderId,
+      userKey: creditRes.userKey,
+      newDep: creditRes.newDep
     });
-
-    if (matchedOrder) {
-      matchedOrder.status = "SUCCESS";
-      matchedOrder.creditedDep = newDep;
-      pendingOrders.set(orderId, matchedOrder);
-    }
-
-    return res.status(200).json({ ok: true, order_id: orderId, userKey: safeUserKey, newDep });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message || "Webhook error" });
   }
@@ -193,17 +243,72 @@ app.post("/webhook", async (req, res) => {
 
 app.post("/check-order", async (req, res) => {
   try {
+    const zapKey = String(process.env.ZAPUPI_KEY || "").trim();
     const orderId = String(req.body?.order_id || "").trim();
+    const reqUser = String(req.body?.user || "").toLowerCase().trim();
+
     if (!orderId) {
       return res.status(400).json({ ok: false, error: "Missing order_id" });
     }
-    const saved = pendingOrders.get(orderId) || null;
+
+    let item = ordersMap.get(orderId) || null;
+
+    if ((!item || item.status === "PENDING") && zapKey) {
+      try {
+        const statusRes = await fetch("https://pay.zapupi.com/api/order-status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ zap_key: zapKey, order_id: orderId })
+        });
+        const statusTxt = await statusRes.text();
+        let stData = {};
+        try {
+          stData = JSON.parse(statusTxt);
+        } catch (_) {
+          stData = {};
+        }
+
+        const remoteStatusRaw =
+          stData?.status ||
+          stData?.payment_status ||
+          stData?.txn_status ||
+          stData?.data?.status ||
+          stData?.data?.payment_status ||
+          "";
+        const norm = normalizeStatus(remoteStatusRaw);
+        const amtVal = Number(
+          stData?.amount || stData?.txn_amount || stData?.data?.amount || item?.amount || 0
+        );
+
+        item = {
+          user: reqUser || item?.user || "",
+          mobile: item?.mobile || "",
+          amount: amtVal,
+          status: norm,
+          credited: Boolean(item?.credited),
+          newDep: item?.newDep ?? null,
+          createdAt: item?.createdAt || Date.now()
+        };
+
+        if (norm === "SUCCESS" && !item.credited && item.user && item.amount > 0) {
+          const creditRes = await findAndCreditUser(item.user, item.mobile, item.amount);
+          if (creditRes.ok) {
+            item.credited = true;
+            item.newDep = creditRes.newDep;
+          }
+        }
+
+        ordersMap.set(orderId, item);
+      } catch (_) {}
+    }
+
     return res.status(200).json({
       ok: true,
       order_id: orderId,
-      status: saved?.status || "PENDING",
-      amount: Number(saved?.amount || 0),
-      creditedDep: saved?.creditedDep ?? null
+      status: item?.status || "PENDING",
+      amount: Number(item?.amount || 0),
+      credited: Boolean(item?.credited),
+      newDep: item?.newDep ?? null
     });
   } catch (err) {
     return res.status(500).json({ ok: false, error: "Check order error" });
@@ -214,3 +319,4 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
+        
