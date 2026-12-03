@@ -4,22 +4,92 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+const pendingOrders = new Map();
+
 app.get("/", (req, res) => {
   res.status(200).send("FF Arena ZapUPI Server Running");
+});
+
+app.post("/create-payment", async (req, res) => {
+  try {
+    const zapKey = String(process.env.ZAPUPI_KEY || "").trim();
+    const amount = Number(req.body?.amount || 0);
+    const rawUser = String(req.body?.user || "").toLowerCase().trim();
+    const customerMobile = String(req.body?.customer_mobile || "").trim();
+
+    if (!zapKey) {
+      return res.status(500).json({ ok: false, error: "Missing ZAPUPI_KEY" });
+    }
+
+    if (!rawUser || Number.isNaN(amount) || amount <= 0) {
+      return res.status(400).json({ ok: false, error: "Invalid user or amount" });
+    }
+
+    const orderId = `FFA_${Date.now()}_${Math.floor(1000 + Math.random() * 9000)}`;
+    const bodyData = {
+      zap_key: zapKey,
+      order_id: orderId,
+      amount: amount
+    };
+
+    if (customerMobile) {
+      bodyData.customer_mobile = customerMobile;
+    }
+
+    const apiRes = await fetch("https://pay.zapupi.com/api/create-order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bodyData)
+    });
+
+    const data = await apiRes.json().catch(() => ({}));
+    const paymentUrl =
+      data?.payment_url ||
+      data?.paymentUrl ||
+      data?.url ||
+      data?.data?.payment_url ||
+      data?.data?.url ||
+      "";
+
+    if (!apiRes.ok || !paymentUrl) {
+      return res.status(502).json({
+        ok: false,
+        error: data?.message || "Failed to create payment order",
+        details: data
+      });
+    }
+
+    pendingOrders.set(orderId, { user: rawUser, amount });
+
+    return res.status(200).json({
+      ok: true,
+      order_id: orderId,
+      payment_url: paymentUrl
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: "Create payment error" });
+  }
 });
 
 app.post("/webhook", async (req, res) => {
   try {
     const payload = req.body || {};
     const status = String(payload.status || payload.payment_status || "").toUpperCase();
-    const amount = Number(payload.amount || 0);
-    const rawUser = String(payload.user || payload.customer_id || payload.order_user || "").toLowerCase().trim();
+    const orderId = String(payload.order_id || payload.orderId || "").trim();
+    const matchedOrder = orderId ? pendingOrders.get(orderId) : null;
+
+    const amount = Number(payload.amount || matchedOrder?.amount || 0);
+    const rawUser = String(
+      payload.user || payload.customer_id || payload.order_user || matchedOrder?.user || ""
+    )
+      .toLowerCase()
+      .trim();
 
     if (status !== "SUCCESS" && status !== "PAID") {
       return res.status(200).json({ ok: true, ignored: true });
     }
 
-    if (!rawUser || amount <= 0) {
+    if (!rawUser || Number.isNaN(amount) || amount <= 0) {
       return res.status(200).json({ ok: true, invalidPayload: true });
     }
 
@@ -46,6 +116,10 @@ app.post("/webhook", async (req, res) => {
       body: JSON.stringify({ dep: newDep })
     });
 
+    if (orderId) {
+      pendingOrders.delete(orderId);
+    }
+
     return res.status(200).json({ ok: true, newDep });
   } catch (err) {
     return res.status(500).json({ ok: false, error: "Webhook error" });
@@ -56,4 +130,3 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
-
