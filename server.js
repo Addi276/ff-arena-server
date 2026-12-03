@@ -4,6 +4,17 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// CORS allow taaki index.html se POST /create-payment block na ho
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") {
+    return res.status(200).end();
+  }
+  next();
+});
+
 const pendingOrders = new Map();
 
 app.get("/", (req, res) => {
@@ -15,10 +26,11 @@ app.post("/create-payment", async (req, res) => {
     const zapKey = String(process.env.ZAPUPI_KEY || "").trim();
     const amount = Number(req.body?.amount || 0);
     const rawUser = String(req.body?.user || "").toLowerCase().trim();
-    const customerMobile = String(req.body?.customer_mobile || "").trim();
+    const rawMobile = String(req.body?.customer_mobile || "").replace(/\D/g, "");
+    const customerMobile = rawMobile.length >= 10 ? rawMobile.slice(-10) : "";
 
     if (!zapKey) {
-      return res.status(500).json({ ok: false, error: "Missing ZAPUPI_KEY" });
+      return res.status(500).json({ ok: false, error: "Missing ZAPUPI_KEY on server" });
     }
 
     if (!rawUser || Number.isNaN(amount) || amount <= 0) {
@@ -42,20 +54,29 @@ app.post("/create-payment", async (req, res) => {
       body: JSON.stringify(bodyData)
     });
 
-    const data = await apiRes.json().catch(() => ({}));
+    const rawText = await apiRes.text();
+    let data = {};
+    try {
+      data = JSON.parse(rawText);
+    } catch (_) {
+      data = {};
+    }
+
     const paymentUrl =
       data?.payment_url ||
       data?.paymentUrl ||
+      data?.redirect_url ||
       data?.url ||
       data?.data?.payment_url ||
+      data?.data?.paymentUrl ||
       data?.data?.url ||
       "";
 
     if (!apiRes.ok || !paymentUrl) {
       return res.status(502).json({
         ok: false,
-        error: data?.message || "Failed to create payment order",
-        details: data
+        error: data?.message || data?.error || `ZapUPI error (${apiRes.status})`,
+        details: data || rawText
       });
     }
 
@@ -67,7 +88,10 @@ app.post("/create-payment", async (req, res) => {
       payment_url: paymentUrl
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: "Create payment error" });
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || "Create payment error"
+    });
   }
 });
 
@@ -108,7 +132,7 @@ app.post("/webhook", async (req, res) => {
     }
 
     const currentDep = Number(userData.dep) || 0;
-    const newDep = currentDep + amount;
+    const newDep = Number((currentDep + amount).toFixed(2));
 
     await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`, {
       method: "PATCH",
