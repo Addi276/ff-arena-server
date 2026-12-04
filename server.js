@@ -146,6 +146,7 @@ app.post("/create-payment", async (req, res) => {
     const rawUser = String(req.body?.user || "").toLowerCase().trim();
     const rawMobile = String(req.body?.customer_mobile || "").replace(/\D/g, "");
     const customerMobile = rawMobile.length >= 10 ? rawMobile.slice(-10) : "";
+    const originUrl = String(req.body?.redirect_url || req.headers.origin || "").trim();
 
     if (!zapKey) {
       return res.status(500).json({ ok: false, error: "Missing ZAPUPI_KEY on server" });
@@ -164,6 +165,10 @@ app.post("/create-payment", async (req, res) => {
 
     if (customerMobile) {
       bodyData.customer_mobile = customerMobile;
+    }
+
+    if (originUrl) {
+      bodyData.redirect_url = originUrl;
     }
 
     const apiRes = await fetch("https://pay.zapupi.com/api/create-order", {
@@ -375,4 +380,3 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
-                                 
