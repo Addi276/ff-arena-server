@@ -28,7 +28,14 @@ function toSafeKey(v) {
 
 function normalizeStatus(raw) {
   const s = String(raw || "").toUpperCase().trim();
-  if (s === "SUCCESS" || s === "PAID" || s === "COMPLETED" || s === "COMPLETE" || s === "PASS") {
+  if (
+    s === "SUCCESS" ||
+    s === "PAID" ||
+    s === "COMPLETED" ||
+    s === "COMPLETE" ||
+    s === "PASS" ||
+    s === "APPROVED"
+  ) {
     return "SUCCESS";
   }
   if (
@@ -89,7 +96,10 @@ async function findAndCreditUser(rawUser, mobileHint, amount) {
     return { ok: false, error: "Invalid amount" };
   }
 
-  let safeUserKey = toSafeKey(rawUser);
+  const cleanUser = String(rawUser || "").toLowerCase().trim();
+  const mobDigits = String(mobileHint || cleanUser || "").replace(/\D/g, "").slice(-10);
+
+  let safeUserKey = toSafeKey(cleanUser);
   let userRes = safeUserKey
     ? await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`)
     : null;
@@ -98,7 +108,6 @@ async function findAndCreditUser(rawUser, mobileHint, amount) {
   if (!userData || typeof userData !== "object") {
     const allUsersRes = await fetch(`${dbUrl}/users.json`);
     const allUsers = await allUsersRes.json().catch(() => null);
-    const mobDigits = String(mobileHint || rawUser || "").replace(/\D/g, "").slice(-10);
 
     if (allUsers && typeof allUsers === "object") {
       for (const k of Object.keys(allUsers)) {
@@ -106,7 +115,7 @@ async function findAndCreditUser(rawUser, mobileHint, amount) {
         if (!uObj || typeof uObj !== "object") continue;
         const uEmail = String(uObj.user || "").toLowerCase().trim();
         const uPhoneDigits = String(uObj.phone || uObj.user || "").replace(/\D/g, "").slice(-10);
-        if ((rawUser && uEmail === rawUser) || (mobDigits && uPhoneDigits === mobDigits)) {
+        if ((cleanUser && uEmail === cleanUser) || (mobDigits && uPhoneDigits === mobDigits)) {
           safeUserKey = k;
           userData = uObj;
           break;
@@ -146,7 +155,9 @@ app.post("/create-payment", async (req, res) => {
     const rawUser = String(req.body?.user || "").toLowerCase().trim();
     const rawMobile = String(req.body?.customer_mobile || "").replace(/\D/g, "");
     const customerMobile = rawMobile.length >= 10 ? rawMobile.slice(-10) : "";
-    const originUrl = String(req.body?.redirect_url || req.headers.origin || "").trim();
+    const originUrl = String(
+      req.body?.redirect_url || req.headers.origin || "https://ff-arena-server-54gn.onrender.com/"
+    ).trim();
 
     if (!zapKey) {
       return res.status(500).json({ ok: false, error: "Missing ZAPUPI_KEY on server" });
@@ -160,15 +171,14 @@ app.post("/create-payment", async (req, res) => {
     const bodyData = {
       zap_key: zapKey,
       order_id: orderId,
-      amount
+      amount,
+      redirect_url: originUrl,
+      success_url: String(req.body?.success_url || originUrl).trim(),
+      failed_url: String(req.body?.failed_url || originUrl).trim()
     };
 
     if (customerMobile) {
       bodyData.customer_mobile = customerMobile;
-    }
-
-    if (originUrl) {
-      bodyData.redirect_url = originUrl;
     }
 
     const apiRes = await fetch("https://pay.zapupi.com/api/create-order", {
@@ -312,7 +322,7 @@ app.post("/check-order", async (req, res) => {
 
     let item = (await getOrderRecord(orderId)) || null;
 
-    if ((!item || item.status === "PENDING") && zapKey) {
+    if ((!item || item.status === "PENDING" || !item.credited) && zapKey) {
       try {
         const statusRes = await fetch("https://pay.zapupi.com/api/order-status", {
           method: "POST",
@@ -333,15 +343,19 @@ app.post("/check-order", async (req, res) => {
           stData?.txn_status ||
           stData?.data?.status ||
           stData?.data?.payment_status ||
-          "";
+          item?.status ||
+          "PENDING";
         const norm = normalizeStatus(remoteStatusRaw);
-        const amtVal = Number(
-          stData?.amount || stData?.txn_amount || stData?.data?.amount || item?.amount || 0
+        const parsedAmt = Number(
+          stData?.amount ?? stData?.txn_amount ?? stData?.data?.amount ?? item?.amount ?? 0
         );
+        const amtVal = !Number.isNaN(parsedAmt) && parsedAmt > 0 ? parsedAmt : Number(item?.amount || 0);
+        const userVal = reqUser || item?.user || "";
+        const mobVal = item?.mobile || "";
 
         item = {
-          user: reqUser || item?.user || "",
-          mobile: item?.mobile || "",
+          user: userVal,
+          mobile: mobVal,
           amount: amtVal,
           status: norm,
           credited: Boolean(item?.credited),
@@ -349,7 +363,7 @@ app.post("/check-order", async (req, res) => {
           createdAt: item?.createdAt || Date.now()
         };
 
-        if (norm === "SUCCESS" && !item.credited && item.user && item.amount > 0) {
+        if (norm === "SUCCESS" && !item.credited && (item.user || item.mobile) && item.amount > 0) {
           const creditRes = await findAndCreditUser(item.user, item.mobile, item.amount);
           if (creditRes.ok) {
             item.credited = true;
