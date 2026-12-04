@@ -17,7 +17,9 @@ app.use((req, res, next) => {
 const ordersMap = new Map();
 
 function getDbUrl() {
-  return String(process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
+  return String(process.env.FIREBASE_DB_URL || "")
+    .replace(/[\[\]()\s]/g, "")
+    .replace(/\/+$/, "");
 }
 
 function toSafeKey(v) {
@@ -26,7 +28,7 @@ function toSafeKey(v) {
 
 function normalizeStatus(raw) {
   const s = String(raw || "").toUpperCase().trim();
-  if (s === "SUCCESS" || s === "PAID" || s === "COMPLETED" || s === "COMPLETE") {
+  if (s === "SUCCESS" || s === "PAID" || s === "COMPLETED" || s === "COMPLETE" || s === "PASS") {
     return "SUCCESS";
   }
   if (
@@ -373,3 +375,4 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
+                                 
