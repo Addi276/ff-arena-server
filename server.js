@@ -16,6 +16,10 @@ app.use((req, res, next) => {
 
 const ordersMap = new Map();
 
+function getDbUrl() {
+  return String(process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
+}
+
 function toSafeKey(v) {
   return String(v || "").toLowerCase().trim().replace(/[^a-z0-9_-]/g, "_");
 }
@@ -38,8 +42,44 @@ function normalizeStatus(raw) {
   return "PENDING";
 }
 
+async function saveOrderRecord(orderId, data) {
+  if (!orderId) return;
+  ordersMap.set(orderId, data);
+  const dbUrl = getDbUrl();
+  if (!dbUrl) return;
+  try {
+    await fetch(`${dbUrl}/orders/${encodeURIComponent(orderId)}.json`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    });
+  } catch (e) {
+    console.error("saveOrderRecord error:", e?.message || e);
+  }
+}
+
+async function getOrderRecord(orderId) {
+  if (!orderId) return null;
+  if (ordersMap.has(orderId)) {
+    return ordersMap.get(orderId);
+  }
+  const dbUrl = getDbUrl();
+  if (!dbUrl) return null;
+  try {
+    const r = await fetch(`${dbUrl}/orders/${encodeURIComponent(orderId)}.json`);
+    const d = await r.json().catch(() => null);
+    if (d && typeof d === "object") {
+      ordersMap.set(orderId, d);
+      return d;
+    }
+  } catch (e) {
+    console.error("getOrderRecord error:", e?.message || e);
+  }
+  return null;
+}
+
 async function findAndCreditUser(rawUser, mobileHint, amount) {
-  const dbUrl = String(process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
+  const dbUrl = getDbUrl();
   if (!dbUrl) return { ok: false, error: "Missing FIREBASE_DB_URL" };
 
   const paidAmount = Number(amount || 0);
@@ -86,11 +126,15 @@ async function findAndCreditUser(rawUser, mobileHint, amount) {
     body: JSON.stringify({ dep: newDep })
   });
 
-  return { ok: true, userKey: safeUserKey, newDep: newDep };
+  return { ok: true, userKey: safeUserKey, newDep };
 }
 
 app.get("/", (req, res) => {
   res.status(200).send("FF Arena ZapUPI Server Running");
+});
+
+app.get("/health", (req, res) => {
+  res.status(200).json({ ok: true, status: "awake" });
 });
 
 app.post("/create-payment", async (req, res) => {
@@ -113,7 +157,7 @@ app.post("/create-payment", async (req, res) => {
     const bodyData = {
       zap_key: zapKey,
       order_id: orderId,
-      amount: amount
+      amount
     };
 
     if (customerMobile) {
@@ -152,10 +196,10 @@ app.post("/create-payment", async (req, res) => {
       });
     }
 
-    ordersMap.set(orderId, {
+    await saveOrderRecord(orderId, {
       user: rawUser,
       mobile: customerMobile,
-      amount: amount,
+      amount,
       status: "PENDING",
       credited: false,
       createdAt: Date.now()
@@ -179,7 +223,7 @@ app.post("/webhook", async (req, res) => {
     const payload = req.body || {};
     const orderId = String(payload.order_id || payload.orderId || payload.txn_id || "").trim();
     const status = normalizeStatus(payload.status || payload.payment_status || payload.txn_status);
-    const matched = orderId ? ordersMap.get(orderId) : null;
+    const matched = orderId ? await getOrderRecord(orderId) : null;
 
     const rawUser = String(
       payload.user || payload.customer_id || payload.order_user || matched?.user || ""
@@ -187,13 +231,14 @@ app.post("/webhook", async (req, res) => {
       .toLowerCase()
       .trim();
     const paidAmount = Number(payload.amount || payload.txn_amount || matched?.amount || 0);
+    const mobileVal = String(payload.customer_mobile || payload.mobile || matched?.mobile || "");
 
     if (orderId) {
-      ordersMap.set(orderId, {
+      await saveOrderRecord(orderId, {
         user: rawUser,
-        mobile: String(payload.customer_mobile || payload.mobile || matched?.mobile || ""),
+        mobile: mobileVal,
         amount: paidAmount || Number(matched?.amount || 0),
-        status: status,
+        status,
         credited: Boolean(matched?.credited),
         newDep: matched?.newDep ?? null,
         createdAt: matched?.createdAt || Date.now()
@@ -201,27 +246,33 @@ app.post("/webhook", async (req, res) => {
     }
 
     if (status !== "SUCCESS") {
-      return res.status(200).json({ ok: true, status: status, credited: false });
+      return res.status(200).json({ ok: true, status, credited: false });
     }
 
     if (matched?.credited) {
-      return res.status(200).json({ ok: true, status: "SUCCESS", alreadyCredited: true, newDep: matched.newDep });
+      return res.status(200).json({
+        ok: true,
+        status: "SUCCESS",
+        alreadyCredited: true,
+        newDep: matched.newDep
+      });
     }
 
-    const creditRes = await findAndCreditUser(
-      rawUser,
-      payload.customer_mobile || payload.mobile || matched?.mobile || "",
-      paidAmount
-    );
+    if (orderId === "Abc123" && !rawUser && !mobileVal) {
+      return res.status(200).json({ ok: true, test: true, message: "Test payload received" });
+    }
+
+    const creditRes = await findAndCreditUser(rawUser, mobileVal, paidAmount);
 
     if (!creditRes.ok) {
+      console.error("Webhook credit error:", creditRes.error, { orderId, rawUser, mobileVal, paidAmount });
       return res.status(200).json({ ok: false, error: creditRes.error });
     }
 
     if (orderId) {
-      ordersMap.set(orderId, {
+      await saveOrderRecord(orderId, {
         user: rawUser,
-        mobile: String(payload.customer_mobile || payload.mobile || matched?.mobile || ""),
+        mobile: mobileVal,
         amount: paidAmount,
         status: "SUCCESS",
         credited: true,
@@ -237,7 +288,8 @@ app.post("/webhook", async (req, res) => {
       newDep: creditRes.newDep
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err?.message || "Webhook error" });
+    console.error("Webhook handler error:", err?.message || err);
+    return res.status(200).json({ ok: false, error: err?.message || "Webhook error" });
   }
 });
 
@@ -251,7 +303,7 @@ app.post("/check-order", async (req, res) => {
       return res.status(400).json({ ok: false, error: "Missing order_id" });
     }
 
-    let item = ordersMap.get(orderId) || null;
+    let item = (await getOrderRecord(orderId)) || null;
 
     if ((!item || item.status === "PENDING") && zapKey) {
       try {
@@ -298,8 +350,10 @@ app.post("/check-order", async (req, res) => {
           }
         }
 
-        ordersMap.set(orderId, item);
-      } catch (_) {}
+        await saveOrderRecord(orderId, item);
+      } catch (e) {
+        console.error("check-order poll error:", e?.message || e);
+      }
     }
 
     return res.status(200).json({
@@ -319,4 +373,3 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
-        
