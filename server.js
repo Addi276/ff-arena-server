@@ -381,10 +381,12 @@ app.post("/check-order", async (req, res) => {
     const reqUser = String(req.body?.user || "").toLowerCase().trim();
 
     if (!orderId) {
-      return res.status(400).json({ ok: false, error: "Missing order_id" });
+      return res.status(400).json({ ok: false, status: "FAILED", credited: false, error: "Missing order_id" });
     }
 
     let item = (await getOrderRecord(orderId)) || null;
+    let remoteStatus = item?.status || "PENDING";
+    let remoteAmount = Number(item?.amount || 0);
 
     if ((!item || item.status === "PENDING" || !item.credited) && zapKey) {
       try {
@@ -407,50 +409,61 @@ app.post("/check-order", async (req, res) => {
           stData?.txn_status ||
           stData?.data?.status ||
           stData?.data?.payment_status ||
-          item?.status ||
-          "PENDING";
-        const norm = normalizeStatus(remoteStatusRaw);
+          "";
+
+        const upperRaw = String(remoteStatusRaw || "").toUpperCase().trim();
+        if (upperRaw) {
+          remoteStatus = normalizeStatus(upperRaw);
+        }
+
         const parsedAmt = Number(
           stData?.amount ?? stData?.txn_amount ?? stData?.data?.amount ?? item?.amount ?? 0
         );
-        const amtVal = !Number.isNaN(parsedAmt) && parsedAmt > 0 ? parsedAmt : Number(item?.amount || 0);
-        const userVal = reqUser || item?.user || "";
-        const mobVal = item?.mobile || "";
-
-        item = {
-          user: userVal,
-          mobile: mobVal,
-          amount: amtVal,
-          status: norm,
-          credited: Boolean(item?.credited),
-          newDep: item?.newDep ?? null,
-          createdAt: item?.createdAt || Date.now()
-        };
-
-        if (norm === "SUCCESS" && !item.credited && (item.user || item.mobile) && item.amount > 0) {
-          const creditRes = await findAndCreditUser(item.user, item.mobile, item.amount);
-          if (creditRes.ok) {
-            item.credited = true;
-            item.newDep = creditRes.newDep;
-          }
+        if (!Number.isNaN(parsedAmt) && parsedAmt > 0) {
+          remoteAmount = parsedAmt;
         }
-
-        await saveOrderRecord(orderId, item);
       } catch (e) {
         console.error("check-order poll error:", e?.message || e);
       }
     }
 
+    const userVal = reqUser || item?.user || "";
+    const mobVal = item?.mobile || "";
+    let alreadyCredited = Boolean(item?.credited);
+    let currentNewDep = item?.newDep ?? null;
+
+    item = {
+      user: userVal,
+      mobile: mobVal,
+      amount: remoteAmount,
+      status: remoteStatus,
+      credited: alreadyCredited,
+      newDep: currentNewDep,
+      createdAt: item?.createdAt || Date.now()
+    };
+
+    if (remoteStatus === "SUCCESS" && !alreadyCredited && (userVal || mobVal) && remoteAmount > 0) {
+      const creditRes = await findAndCreditUser(userVal, mobVal, remoteAmount);
+      if (creditRes.ok) {
+        alreadyCredited = true;
+        currentNewDep = creditRes.newDep;
+        item.credited = true;
+        item.newDep = currentNewDep;
+      }
+    }
+
+    await saveOrderRecord(orderId, item);
+
     return res.status(200).json({
       ok: true,
       order_id: orderId,
-      status: item?.status || "PENDING",
-      amount: Number(item?.amount || 0),
-      credited: Boolean(item?.credited),
-      newDep: item?.newDep ?? null
+      status: remoteStatus,
+      amount: remoteAmount,
+      credited: alreadyCredited,
+      newDep: currentNewDep
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: "Check order error" });
+    return res.status(500).json({ ok: false, status: "PENDING", credited: false, error: "Check order error" });
   }
 });
 
