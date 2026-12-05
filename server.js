@@ -82,7 +82,7 @@ async function saveOrderRecord(orderId, data) {
       body: JSON.stringify(data)
     });
   } catch (e) {
-    console.error("saveOrderRecord error:", e?.message || e);
+    console.error("saveOrderRecord error:", e?.message || e, e?.cause?.code || e?.cause || "");
   }
 }
 
@@ -101,7 +101,7 @@ async function getOrderRecord(orderId) {
       return d;
     }
   } catch (e) {
-    console.error("getOrderRecord error:", e?.message || e);
+    console.error("getOrderRecord error:", e?.message || e, e?.cause?.code || e?.cause || "");
   }
   return null;
 }
@@ -119,27 +119,45 @@ async function findAndCreditUser(rawUser, mobileHint, amount) {
   const mobDigits = String(mobileHint || cleanUser || "").replace(/\D/g, "").slice(-10);
 
   let safeUserKey = toSafeKey(cleanUser);
-  let userRes = safeUserKey
-    ? await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`)
-    : null;
-  let userData = userRes ? await userRes.json().catch(() => null) : null;
+  let userData = null;
+
+  try {
+    if (safeUserKey) {
+      const userRes = await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`);
+      const parsedUser = await userRes.json().catch(() => null);
+      if (parsedUser && typeof parsedUser === "object") {
+        userData = parsedUser;
+      }
+    }
+  } catch (e) {
+    console.error("findAndCreditUser direct lookup error:", e?.message || e, e?.cause?.code || "");
+  }
 
   if (!userData || typeof userData !== "object") {
-    const allUsersRes = await fetch(`${dbUrl}/users.json`);
-    const allUsers = await allUsersRes.json().catch(() => null);
+    try {
+      const allUsersRes = await fetch(`${dbUrl}/users.json`);
+      const allUsers = await allUsersRes.json().catch(() => null);
 
-    if (allUsers && typeof allUsers === "object") {
-      for (const k of Object.keys(allUsers)) {
-        const uObj = allUsers[k];
-        if (!uObj || typeof uObj !== "object") continue;
-        const uEmail = String(uObj.user || "").toLowerCase().trim();
-        const uPhoneDigits = String(uObj.phone || uObj.user || "").replace(/\D/g, "").slice(-10);
-        if ((cleanUser && uEmail === cleanUser) || (mobDigits && uPhoneDigits === mobDigits)) {
-          safeUserKey = k;
-          userData = uObj;
-          break;
+      if (allUsers && typeof allUsers === "object") {
+        for (const k of Object.keys(allUsers)) {
+          const uObj = allUsers[k];
+          if (!uObj || typeof uObj !== "object") continue;
+          const uKeyLower = String(k || "").toLowerCase().trim();
+          const uEmail = String(uObj.user || "").toLowerCase().trim();
+          const uPhoneDigits = String(uObj.phone || uObj.user || "").replace(/\D/g, "").slice(-10);
+          if (
+            (cleanUser && (uKeyLower === cleanUser || uKeyLower === safeUserKey || uEmail === cleanUser)) ||
+            (mobDigits && uPhoneDigits === mobDigits)
+          ) {
+            safeUserKey = k;
+            userData = uObj;
+            break;
+          }
         }
       }
+    } catch (e) {
+      console.error("findAndCreditUser allUsers lookup error:", e?.message || e, e?.cause?.code || "");
+      return { ok: false, error: "Firebase users fetch failed" };
     }
   }
 
@@ -150,11 +168,19 @@ async function findAndCreditUser(rawUser, mobileHint, amount) {
   const currentDep = Number(userData.dep) || 0;
   const newDep = Number((currentDep + paidAmount).toFixed(2));
 
-  await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ dep: newDep })
-  });
+  try {
+    const patchRes = await fetch(`${dbUrl}/users/${encodeURIComponent(safeUserKey)}.json`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dep: newDep })
+    });
+    if (!patchRes.ok) {
+      return { ok: false, error: `Firebase PATCH failed (${patchRes.status})` };
+    }
+  } catch (e) {
+    console.error("findAndCreditUser patch error:", e?.message || e, e?.cause?.code || "");
+    return { ok: false, error: "Firebase user update fetch failed" };
+  }
 
   return { ok: true, userKey: safeUserKey, newDep };
 }
@@ -307,7 +333,7 @@ app.post("/webhook", async (req, res) => {
     const matched = orderId ? await getOrderRecord(orderId) : null;
 
     const rawUser = String(
-      payload.user || payload.customer_id || payload.order_user || matched?.user || ""
+      payload.user || payload.customer_id || payload.order_user || matched?.user || "addi"
     )
       .toLowerCase()
       .trim();
@@ -339,7 +365,7 @@ app.post("/webhook", async (req, res) => {
       });
     }
 
-    if (orderId === "Abc123" && !rawUser && !mobileVal) {
+    if (orderId === "Abc123" && !payload.user && !mobileVal && !paidAmount) {
       return res.status(200).json({ ok: true, test: true, message: "Test payload received" });
     }
 
@@ -369,7 +395,7 @@ app.post("/webhook", async (req, res) => {
       newDep: creditRes.newDep
     });
   } catch (err) {
-    console.error("Webhook handler error:", err?.message || err);
+    console.error("Webhook handler error:", err?.message || err, err?.cause?.code || "");
     return res.status(200).json({ ok: false, error: err?.message || "Webhook error" });
   }
 });
@@ -423,11 +449,11 @@ app.post("/check-order", async (req, res) => {
           remoteAmount = parsedAmt;
         }
       } catch (e) {
-        console.error("check-order poll error:", e?.message || e);
+        console.error("check-order poll error:", e?.message || e, e?.cause?.code || e?.cause || "");
       }
     }
 
-    const userVal = reqUser || item?.user || "";
+    const userVal = reqUser || item?.user || "addi";
     const mobVal = item?.mobile || "";
     let alreadyCredited = Boolean(item?.credited);
     let currentNewDep = item?.newDep ?? null;
@@ -471,3 +497,4 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
+  
