@@ -18,9 +18,14 @@ app.use((req, res, next) => {
 const ordersMap = new Map();
 
 function getDbUrl() {
-  return String(process.env.FIREBASE_DB_URL || "")
-    .replace(/[\[\]()\s]/g, "")
-    .replace(/\/+$/, "");
+  const raw = String(process.env.FIREBASE_DB_URL || "")
+    .trim()
+    .replace(/^["']+|["']+$/g, "");
+  const match = raw.match(
+    /https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?(?:\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=-]*)?/
+  );
+  const clean = (match ? match[0] : raw).replace(/\/+$/, "");
+  return clean;
 }
 
 function toSafeKey(v) {
@@ -497,4 +502,4 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
-  
+        
