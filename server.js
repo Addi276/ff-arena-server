@@ -1,4 +1,5 @@
 const express = require("express");
+const admin = require("firebase-admin");
 const app = express();
 
 app.use(express.json());
@@ -49,6 +50,24 @@ function normalizeStatus(raw) {
     return "FAILED";
   }
   return "PENDING";
+}
+
+let pushReady = false;
+try {
+  const rawSvc = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+  const dbUrl = getDbUrl();
+  if (rawSvc && !admin.apps.length) {
+    const serviceAccount = JSON.parse(rawSvc);
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+      databaseURL: dbUrl || undefined
+    });
+    pushReady = true;
+  } else if (admin.apps.length) {
+    pushReady = true;
+  }
+} catch (err) {
+  console.error("Firebase Admin init error:", err?.message || err);
 }
 
 async function saveOrderRecord(orderId, data) {
@@ -145,7 +164,52 @@ app.get("/", (req, res) => {
 });
 
 app.get("/health", (req, res) => {
-  res.status(200).json({ ok: true, status: "awake" });
+  res.status(200).json({ ok: true, status: "awake", pushReady });
+});
+
+app.post("/send-push", async (req, res) => {
+  try {
+    if (!pushReady) {
+      return res.status(400).json({ ok: false, error: "FIREBASE_SERVICE_ACCOUNT_JSON not configured" });
+    }
+    const dbUrl = getDbUrl();
+    if (!dbUrl) {
+      return res.status(400).json({ ok: false, error: "FIREBASE_DB_URL missing" });
+    }
+
+    const title = String(req.body?.title || "FF Arena").trim();
+    const body = String(req.body?.body || "New tournament update!").trim();
+
+    const tokRes = await fetch(`${dbUrl}/fcmTokens.json`);
+    const tokMap = await tokRes.json().catch(() => null);
+    const tokens = [];
+
+    if (tokMap && typeof tokMap === "object") {
+      for (const k of Object.keys(tokMap)) {
+        const entry = tokMap[k];
+        const t = typeof entry === "string" ? entry : entry?.token;
+        if (t && tokens.indexOf(t) === -1) tokens.push(t);
+      }
+    }
+
+    if (!tokens.length) {
+      return res.status(200).json({ ok: true, sent: 0, message: "No FCM tokens found" });
+    }
+
+    const resp = await admin.messaging().sendEachForMulticast({
+      tokens,
+      notification: { title, body },
+      data: { title, body }
+    });
+
+    return res.status(200).json({
+      ok: true,
+      sent: resp.successCount,
+      failed: resp.failureCount
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || "Send push failed" });
+  }
 });
 
 app.post("/create-payment", async (req, res) => {
