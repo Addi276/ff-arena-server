@@ -191,7 +191,34 @@ async function findAndCreditUser(rawUser, mobileHint, amount) {
 }
 
 app.get("/", (req, res) => {
-  res.status(200).send("FF Arena ZapUPI Server Running");
+  res.status(200).send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FF Arena</title>
+<style>
+body{margin:0;font-family:sans-serif;background:#070d19;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px;text-align:center}
+.box{max-width:360px;width:100%;background:#0f1b33;border:1px solid #263759;border-radius:16px;padding:22px}
+h3{margin:0 0 8px;color:#38bdf8}
+p{margin:0 0 16px;font-size:14px;color:#cbd5e1;line-height:1.5}
+button{width:100%;padding:12px;border:0;border-radius:10px;background:#10b981;color:#fff;font-size:15px;font-weight:bold;cursor:pointer}
+</style>
+</head>
+<body>
+  <div class="box">
+    <h3>FF Arena Payment</h3>
+    <p>Aapka payment process ho chuka hai. App mein wapas jaakar status apne aap update ho jayega.</p>
+    <button type="button" onclick="goBackApp()">Back to FF Arena</button>
+  </div>
+  <script>
+    function goBackApp(){
+      try{ window.close(); }catch(e){}
+      try{ window.history.go(-2); }catch(e){ window.history.back(); }
+    }
+  </script>
+</body>
+</html>`);
 });
 
 app.get("/health", (req, res) => {
