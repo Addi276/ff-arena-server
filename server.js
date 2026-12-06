@@ -416,10 +416,21 @@ app.post("/check-order", async (req, res) => {
     }
 
     let item = (await getOrderRecord(orderId)) || null;
-    let remoteStatus = item?.status || "PENDING";
+    let remoteStatus = "PENDING";
     let remoteAmount = Number(item?.amount || 0);
 
-    if ((!item || item.status === "PENDING" || !item.credited) && zapKey) {
+    if (item?.credited === true && Number(item?.newDep) > 0) {
+      return res.status(200).json({
+        ok: true,
+        order_id: orderId,
+        status: "SUCCESS",
+        amount: remoteAmount,
+        credited: true,
+        newDep: Number(item.newDep)
+      });
+    }
+
+    if (zapKey) {
       try {
         const statusRes = await fetch("https://pay.zapupi.com/api/order-status", {
           method: "POST",
@@ -427,6 +438,8 @@ app.post("/check-order", async (req, res) => {
           body: JSON.stringify({ zap_key: zapKey, order_id: orderId })
         });
         const statusTxt = await statusRes.text();
+        console.log("ZapUPI order-status raw:", orderId, statusTxt);
+
         let stData = {};
         try {
           stData = JSON.parse(statusTxt);
@@ -434,17 +447,36 @@ app.post("/check-order", async (req, res) => {
           stData = {};
         }
 
-        const remoteStatusRaw =
-          stData?.status ||
-          stData?.payment_status ||
-          stData?.txn_status ||
-          stData?.data?.status ||
-          stData?.data?.payment_status ||
-          "";
+        const raw1 = String(stData?.status || "").toUpperCase().trim();
+        const raw2 = String(stData?.payment_status || "").toUpperCase().trim();
+        const raw3 = String(stData?.data?.status || "").toUpperCase().trim();
+        const raw4 = String(stData?.data?.payment_status || "").toUpperCase().trim();
 
-        const upperRaw = String(remoteStatusRaw || "").toUpperCase().trim();
-        if (upperRaw) {
-          remoteStatus = normalizeStatus(upperRaw);
+        const isExplicitFail = [raw1, raw2, raw3, raw4].some((v) =>
+          ["FAILED", "FAIL", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED"].includes(v)
+        );
+
+        const isExplicitSuccess =
+          !isExplicitFail &&
+          (raw1 === "SUCCESS" ||
+            raw1 === "PAID" ||
+            raw1 === "COMPLETED" ||
+            raw2 === "SUCCESS" ||
+            raw2 === "PAID" ||
+            raw2 === "COMPLETED" ||
+            raw3 === "SUCCESS" ||
+            raw3 === "PAID" ||
+            raw3 === "COMPLETED" ||
+            raw4 === "SUCCESS" ||
+            raw4 === "PAID" ||
+            raw4 === "COMPLETED");
+
+        if (isExplicitFail) {
+          remoteStatus = "FAILED";
+        } else if (isExplicitSuccess) {
+          remoteStatus = "SUCCESS";
+        } else {
+          remoteStatus = "PENDING";
         }
 
         const parsedAmt = Number(
@@ -455,40 +487,41 @@ app.post("/check-order", async (req, res) => {
         }
       } catch (e) {
         console.error("check-order poll error:", e?.message || e, e?.cause?.code || e?.cause || "");
+        remoteStatus = "PENDING";
       }
     }
 
     const userVal = reqUser || item?.user || "addi";
     const mobVal = item?.mobile || "";
-    let alreadyCredited = Boolean(item?.credited);
-    let currentNewDep = item?.newDep ?? null;
+    let alreadyCredited = false;
+    let currentNewDep = null;
 
-    item = {
+    if (remoteStatus === "SUCCESS" && (userVal || mobVal) && remoteAmount > 0) {
+      const creditRes = await findAndCreditUser(userVal, mobVal, remoteAmount);
+      if (creditRes.ok) {
+        alreadyCredited = true;
+        currentNewDep = creditRes.newDep;
+      } else {
+        remoteStatus = "PENDING";
+      }
+    }
+
+    const updatedItem = {
       user: userVal,
       mobile: mobVal,
       amount: remoteAmount,
-      status: remoteStatus,
+      status: alreadyCredited ? "SUCCESS" : remoteStatus,
       credited: alreadyCredited,
       newDep: currentNewDep,
       createdAt: item?.createdAt || Date.now()
     };
 
-    if (remoteStatus === "SUCCESS" && !alreadyCredited && (userVal || mobVal) && remoteAmount > 0) {
-      const creditRes = await findAndCreditUser(userVal, mobVal, remoteAmount);
-      if (creditRes.ok) {
-        alreadyCredited = true;
-        currentNewDep = creditRes.newDep;
-        item.credited = true;
-        item.newDep = currentNewDep;
-      }
-    }
-
-    await saveOrderRecord(orderId, item);
+    await saveOrderRecord(orderId, updatedItem);
 
     return res.status(200).json({
       ok: true,
       order_id: orderId,
-      status: remoteStatus,
+      status: updatedItem.status,
       amount: remoteAmount,
       credited: alreadyCredited,
       newDep: currentNewDep
@@ -502,4 +535,3 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
-        
