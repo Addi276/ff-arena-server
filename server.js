@@ -415,9 +415,8 @@ app.post("/check-order", async (req, res) => {
       return res.status(400).json({ ok: false, status: "FAILED", credited: false, error: "Missing order_id" });
     }
 
-    let item = (await getOrderRecord(orderId)) || null;
-    let remoteStatus = "PENDING";
-    let remoteAmount = Number(item?.amount || 0);
+    const item = (await getOrderRecord(orderId)) || null;
+    const remoteAmount = Number(item?.amount || 0);
 
     if (item?.credited === true && Number(item?.newDep) > 0) {
       return res.status(200).json({
@@ -438,81 +437,23 @@ app.post("/check-order", async (req, res) => {
           body: JSON.stringify({ zap_key: zapKey, order_id: orderId })
         });
         const statusTxt = await statusRes.text();
-        console.log("ZapUPI order-status raw:", orderId, statusTxt);
-
-        let stData = {};
-        try {
-          stData = JSON.parse(statusTxt);
-        } catch (_) {
-          stData = {};
-        }
-
-        const raw1 = String(stData?.status || "").toUpperCase().trim();
-        const raw2 = String(stData?.payment_status || "").toUpperCase().trim();
-        const raw3 = String(stData?.data?.status || "").toUpperCase().trim();
-        const raw4 = String(stData?.data?.payment_status || "").toUpperCase().trim();
-
-        const isExplicitFail = [raw1, raw2, raw3, raw4].some((v) =>
-          ["FAILED", "FAIL", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED"].includes(v)
-        );
-
-        const isExplicitSuccess =
-          !isExplicitFail &&
-          (raw1 === "SUCCESS" ||
-            raw1 === "PAID" ||
-            raw1 === "COMPLETED" ||
-            raw2 === "SUCCESS" ||
-            raw2 === "PAID" ||
-            raw2 === "COMPLETED" ||
-            raw3 === "SUCCESS" ||
-            raw3 === "PAID" ||
-            raw3 === "COMPLETED" ||
-            raw4 === "SUCCESS" ||
-            raw4 === "PAID" ||
-            raw4 === "COMPLETED");
-
-        if (isExplicitFail) {
-          remoteStatus = "FAILED";
-        } else if (isExplicitSuccess) {
-          remoteStatus = "SUCCESS";
-        } else {
-          remoteStatus = "PENDING";
-        }
-
-        const parsedAmt = Number(
-          stData?.amount ?? stData?.txn_amount ?? stData?.data?.amount ?? item?.amount ?? 0
-        );
-        if (!Number.isNaN(parsedAmt) && parsedAmt > 0) {
-          remoteAmount = parsedAmt;
-        }
+        console.log("ZAPUPI_STATUS_DEBUG:", orderId, statusTxt);
       } catch (e) {
         console.error("check-order poll error:", e?.message || e, e?.cause?.code || e?.cause || "");
-        remoteStatus = "PENDING";
       }
     }
 
+    const remoteStatus = "PENDING";
     const userVal = reqUser || item?.user || "addi";
     const mobVal = item?.mobile || "";
-    let alreadyCredited = false;
-    let currentNewDep = null;
-
-    if (remoteStatus === "SUCCESS" && (userVal || mobVal) && remoteAmount > 0) {
-      const creditRes = await findAndCreditUser(userVal, mobVal, remoteAmount);
-      if (creditRes.ok) {
-        alreadyCredited = true;
-        currentNewDep = creditRes.newDep;
-      } else {
-        remoteStatus = "PENDING";
-      }
-    }
 
     const updatedItem = {
       user: userVal,
       mobile: mobVal,
       amount: remoteAmount,
-      status: alreadyCredited ? "SUCCESS" : remoteStatus,
-      credited: alreadyCredited,
-      newDep: currentNewDep,
+      status: remoteStatus,
+      credited: false,
+      newDep: null,
       createdAt: item?.createdAt || Date.now()
     };
 
@@ -521,10 +462,10 @@ app.post("/check-order", async (req, res) => {
     return res.status(200).json({
       ok: true,
       order_id: orderId,
-      status: updatedItem.status,
+      status: remoteStatus,
       amount: remoteAmount,
-      credited: alreadyCredited,
-      newDep: currentNewDep
+      credited: false,
+      newDep: null
     });
   } catch (err) {
     return res.status(500).json({ ok: false, status: "PENDING", credited: false, error: "Check order error" });
@@ -535,3 +476,4 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
+        
