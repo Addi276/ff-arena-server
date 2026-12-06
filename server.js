@@ -415,8 +415,9 @@ app.post("/check-order", async (req, res) => {
       return res.status(400).json({ ok: false, status: "FAILED", credited: false, error: "Missing order_id" });
     }
 
-    const item = (await getOrderRecord(orderId)) || null;
-    const remoteAmount = Number(item?.amount || 0);
+    let item = (await getOrderRecord(orderId)) || null;
+    let remoteStatus = "PENDING";
+    let remoteAmount = Number(item?.amount || 0);
 
     if (item?.credited === true && Number(item?.newDep) > 0) {
       return res.status(200).json({
@@ -438,22 +439,77 @@ app.post("/check-order", async (req, res) => {
         });
         const statusTxt = await statusRes.text();
         console.log("ZAPUPI_STATUS_DEBUG:", orderId, statusTxt);
+
+        let stData = {};
+        try {
+          stData = JSON.parse(statusTxt);
+        } catch (_) {
+          stData = {};
+        }
+
+        const innerSt = String(
+          stData?.data?.status ??
+          stData?.data?.payment_status ??
+          stData?.data?.txn_status ??
+          ""
+        )
+          .toUpperCase()
+          .trim();
+
+        if (
+          innerSt === "SUCCESS" ||
+          innerSt === "PAID" ||
+          innerSt === "COMPLETED" ||
+          innerSt === "COMPLETE"
+        ) {
+          remoteStatus = "SUCCESS";
+        } else if (
+          innerSt === "FAILED" ||
+          innerSt === "FAIL" ||
+          innerSt === "CANCELLED" ||
+          innerSt === "CANCELED" ||
+          innerSt === "EXPIRED" ||
+          innerSt === "REJECTED"
+        ) {
+          remoteStatus = "FAILED";
+        } else {
+          remoteStatus = "PENDING";
+        }
+
+        const parsedAmt = Number(
+          stData?.data?.amount ?? stData?.data?.pay_amount ?? item?.amount ?? 0
+        );
+        if (!Number.isNaN(parsedAmt) && parsedAmt > 0) {
+          remoteAmount = parsedAmt;
+        }
       } catch (e) {
         console.error("check-order poll error:", e?.message || e, e?.cause?.code || e?.cause || "");
+        remoteStatus = "PENDING";
       }
     }
 
-    const remoteStatus = "PENDING";
     const userVal = reqUser || item?.user || "addi";
     const mobVal = item?.mobile || "";
+    let alreadyCredited = false;
+    let currentNewDep = null;
+
+    if (remoteStatus === "SUCCESS" && (userVal || mobVal) && remoteAmount > 0) {
+      const creditRes = await findAndCreditUser(userVal, mobVal, remoteAmount);
+      if (creditRes.ok) {
+        alreadyCredited = true;
+        currentNewDep = creditRes.newDep;
+      } else {
+        remoteStatus = "PENDING";
+      }
+    }
 
     const updatedItem = {
       user: userVal,
       mobile: mobVal,
       amount: remoteAmount,
-      status: remoteStatus,
-      credited: false,
-      newDep: null,
+      status: alreadyCredited ? "SUCCESS" : remoteStatus,
+      credited: alreadyCredited,
+      newDep: currentNewDep,
       createdAt: item?.createdAt || Date.now()
     };
 
@@ -462,10 +518,10 @@ app.post("/check-order", async (req, res) => {
     return res.status(200).json({
       ok: true,
       order_id: orderId,
-      status: remoteStatus,
+      status: updatedItem.status,
       amount: remoteAmount,
-      credited: false,
-      newDep: null
+      credited: alreadyCredited,
+      newDep: currentNewDep
     });
   } catch (err) {
     return res.status(500).json({ ok: false, status: "PENDING", credited: false, error: "Check order error" });
@@ -476,4 +532,3 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log("Server running on port", PORT);
 });
-        
